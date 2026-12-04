@@ -1,0 +1,16 @@
+.git
+.gitignore
+.venv
+.pylibs
+.pytest_cache
+__pycache__
+**/__pycache__
+*.pyc
+data
+*.db
+*.db-wal
+*.db-shm
+README.md
+tests
+scripts/trial_switch.sh
+examples

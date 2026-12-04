@@ -1,0 +1,28 @@
+services:
+  energy-switch-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: energy-switch-api:1.0.0
+    container_name: energy-switch-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite file inside the named volume; all clocks are UTC.
+      ENERGY_DB: /data/energy.db
+      AUTO_SEED: "1"
+      # Demo-only repeatable reset endpoint used by scripts/trial_switch.sh.
+      ENABLE_DEMO_ADMIN: "1"
+      TZ: "UTC"
+    volumes:
+      - energy-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=5).status==200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+volumes:
+  energy-data:

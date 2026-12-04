@@ -1,0 +1,124 @@
+# REST Client requests (VS Code "REST Client" extension / JetBrains HTTP Client).
+# Usage: open this file and send requests top-to-bottom against a running server.
+@base = http://127.0.0.1:8000
+@bizDate = 2026-12-03
+
+### Health
+GET {{base}}/api/v1/health
+
+### Reset demo data (only when ENABLE_DEMO_ADMIN=1, e.g. docker compose default)
+POST {{base}}/api/v1/admin/reset-demo
+Content-Type: application/json
+
+{}
+
+### Full registered catalog
+GET {{base}}/api/v1/catalog
+
+### Current same-version supply list with formulas + absolute UTC instants
+GET {{base}}/api/v1/supply-list?biz_date={{bizDate}}
+
+### Version history
+GET {{base}}/api/v1/supply-list/versions
+
+### Pinned original v1 supply list
+GET {{base}}/api/v1/supply-list/versions/1?biz_date={{bizDate}}
+
+### TRIAL 1 — preview a timing-blocked stop set (no state change)
+# Stop F01,F03: M-PEAK's earliest replacement starts 02:20 UTC, after its 02:00 cutoff.
+POST {{base}}/api/v1/switch-previews
+Content-Type: application/json
+
+{
+  "field_ids": ["F01", "F03"],
+  "biz_date": "{{bizDate}}"
+}
+
+### TRIAL 2 — submit the blocked set (expect 409; list and formulas unchanged)
+POST {{base}}/api/v1/switch-requests
+Content-Type: application/json
+
+{
+  "field_ids": ["F01", "F03"],
+  "note": "http-client trial: expected blocked"
+}
+
+### TRIAL 3 — submit the viable stop group (expect 201, new version 2)
+POST {{base}}/api/v1/switch-requests
+Content-Type: application/json
+
+{
+  "field_ids": ["F07", "F08", "F09", "F11", "F12"],
+  "note": "http-client trial: stop late redundant totals"
+}
+
+### Downstream query after the switch: v2 supply list + alternative formulas
+GET {{base}}/api/v1/supply-list?biz_date={{bizDate}}
+
+### TRIAL 4 — after v2, stopping F10 is impossible (M-TIE/M-BAL have no exact formula)
+# Already-stopped F07/F08/F09/F11/F12 are excluded from this verification.
+POST {{base}}/api/v1/switch-previews
+Content-Type: application/json
+
+{
+  "field_ids": ["F10"]
+}
+
+### Submitting an already-stopped field is rejected (409 fields_already_stopped)
+POST {{base}}/api/v1/switch-requests
+Content-Type: application/json
+
+{
+  "field_ids": ["F07"]
+}
+
+### Switch request audit trail
+GET {{base}}/api/v1/switch-requests
+
+### Exact numeric verification with concrete loop net values
+POST {{base}}/api/v1/verify/formula
+Content-Type: application/json
+
+{
+  "metric_code": "M-BAL",
+  "loop_values": {
+    "C01": 10, "C02": 7, "C03": 0,
+    "C04": 20, "C05": 11, "C06": 0,
+    "C07": 30, "C08": 13, "C09": 0, "C10": 0
+  }
+}
+
+### Randomized exact-equality self-check (arbitrary signed loop net values)
+POST {{base}}/api/v1/verify/random-check
+Content-Type: application/json
+
+{
+  "iterations": 500,
+  "seed": 20261204
+}
+
+### Register your own loop / field / metric (generic catalog API)
+POST {{base}}/api/v1/loops
+Content-Type: application/json
+
+{ "code": "L-DEMO-1", "name": "自定义回路" }
+
+POST {{base}}/api/v1/fields
+Content-Type: application/json
+
+{
+  "code": "F-DEMO-1",
+  "name": "自定义字段",
+  "arrival_utc": "01:30:00",
+  "loop_codes": ["L-DEMO-1"]
+}
+
+POST {{base}}/api/v1/metrics
+Content-Type: application/json
+
+{
+  "code": "M-DEMO-1",
+  "name": "自定义指标",
+  "deadline_utc": "05:00:00",
+  "loop_codes": ["L-DEMO-1"]
+}
