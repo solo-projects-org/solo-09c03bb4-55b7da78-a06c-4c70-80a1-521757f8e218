@@ -1,0 +1,118 @@
+# 历史版单项复算请求集（财务日结差额场景）
+# Usage: open this file in VS Code "REST Client" / JetBrains HTTP Client and
+# send requests top-to-bottom against a running server (docker compose up --build).
+@base = http://127.0.0.1:8000
+
+### 0. 健康检查（确认服务与当前版本）
+GET {{base}}/api/v1/health
+
+### 1. 查看复算资料备齐状态（只读新资料表，不读快照）
+GET {{base}}/api/v1/verify/materials
+
+### 2. （可选）显式备齐 / 重试：全部版本全部指标
+# 服务启动时 lifespan 与 `python -m app.seed` 已自动执行一次；
+# 若曾发生写入失败，用本请求重试，返回每个版本的资料行数。
+POST {{base}}/api/v1/verify/materials/prepare
+Content-Type: application/json
+
+{}
+
+### 3. （可选）只备齐历史 v1 的 M-BAL 单项资料
+POST {{base}}/api/v1/verify/materials/prepare
+Content-Type: application/json
+
+{
+  "version": 1,
+  "metric_code": "M-BAL"
+}
+
+### 4. ★ 财务日结差额：把当天回路净电量代入【旧版 v1】M-BAL 原口径公式
+# 这就是题目要求的“指定 version 和 metric_code 的单项复算”请求。
+# 备齐后服务只读取 v1/M-BAL 的原口径、公式与公式用到的 4 个字段回路
+# （F01/F03/F05/F10 的回路清单），不读整份 snapshot_json，也不读现行目录。
+#
+# 本例当天净电量手算结果：
+#   原口径 M-BAL = C01+C04+C07 = 10+20+30 = 60
+#   F01=C01+C02=17, F03=C04+C05=31, F05=C07+C08=43, F10=C02+C05+C08=31
+#   公式值 = F01 + F03 + F05 - F10 = 17+31+43-31 = 60
+POST {{base}}/api/v1/verify/formula
+Content-Type: application/json
+
+{
+  "version": 1,
+  "metric_code": "M-BAL",
+  "loop_values": {
+    "C01": 10,
+    "C02": 7,
+    "C03": 0,
+    "C04": 20,
+    "C05": 11,
+    "C06": 0,
+    "C07": 30,
+    "C08": 13,
+    "C09": -4,
+    "C10": 6
+  }
+}
+
+### 5. 同一旧版的另一个指标 M-PEAK（截止 02:00 的负荷抽测）
+# 原口径 = C01+C02+C04+C05 = 48；公式 F01+F03 = 17+31 = 48
+POST {{base}}/api/v1/verify/formula
+Content-Type: application/json
+
+{
+  "version": 1,
+  "metric_code": "M-PEAK",
+  "loop_values": {
+    "C01": 10, "C02": 7, "C03": 0,
+    "C04": 20, "C05": 11, "C06": 0,
+    "C07": 30, "C08": 13, "C09": -4, "C10": 6
+  }
+}
+
+### 6. 历史 v2（切换生效后的版本）单项复算：M-TIE 仍为 F10
+POST {{base}}/api/v1/verify/formula
+Content-Type: application/json
+
+{
+  "version": 2,
+  "metric_code": "M-TIE",
+  "loop_values": {
+    "C01": 10, "C02": 7, "C03": 0,
+    "C04": 20, "C05": 11, "C06": 0,
+    "C07": 30, "C08": 13, "C09": -4, "C10": 6
+  }
+}
+
+### 7. 版里没有的指标：直接 404 metric_not_in_version（无需读整份快照确认）
+POST {{base}}/api/v1/verify/formula
+Content-Type: application/json
+
+{
+  "version": 1,
+  "metric_code": "M-DOES-NOT-EXIST",
+  "loop_values": {"C01": 1}
+}
+
+### 8. 不存在的版本：404 version_not_found
+POST {{base}}/api/v1/verify/formula
+Content-Type: application/json
+
+{
+  "version": 99,
+  "metric_code": "M-BAL",
+  "loop_values": {"C01": 1}
+}
+
+### 9. 对照：同版全量复算（不带 metric_code），用于核对单项结果逐项一致
+POST {{base}}/api/v1/verify/formula
+Content-Type: application/json
+
+{
+  "version": 1,
+  "loop_values": {
+    "C01": 10, "C02": 7, "C03": 0,
+    "C04": 20, "C05": 11, "C06": 0,
+    "C07": 30, "C08": 13, "C09": -4, "C10": 6
+  }
+}

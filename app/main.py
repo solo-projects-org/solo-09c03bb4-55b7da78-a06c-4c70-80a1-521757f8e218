@@ -18,7 +18,7 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import db, service
+from . import db, materials, service
 from .schemas import (
     FieldIn,
     LoopIn,
@@ -27,11 +27,12 @@ from .schemas import (
     SwitchPreviewIn,
     SwitchRequestIn,
     VerifyFormulaIn,
+    VerifyMaterialPrepareIn,
 )
 from .timeutil import today_utc
 
 APP_TITLE = "能耗仓电表字段停收切换 API"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 
 def _demo_admin_enabled() -> bool:
@@ -51,6 +52,11 @@ async def lifespan(app: FastAPI):
 
                 seed_demo(conn)
             service.ensure_baseline_version(conn)
+            # Warm the persisted per-version/per-metric recompute materials so
+            # version+metric verify requests take the narrow fast path even
+            # after a restart.  Best-effort: failures stay on the snapshot
+            # fallback and are retried lazily / via the prepare endpoint.
+            materials.ensure_all_versions(conn)
         finally:
             conn.close()
     yield
@@ -120,6 +126,9 @@ def root() -> dict:
             "GET  /api/v1/supply-list/versions/{version}",
             "POST /api/v1/verify/formula",
             "POST /api/v1/verify/random-check",
+            "GET  /api/v1/verify/materials",
+            "POST /api/v1/verify/materials/prepare",
+            "POST /api/v1/admin/reset-demo",
         ],
     }
 
@@ -248,6 +257,36 @@ def random_check(payload: RandomCheckIn, conn=Depends(get_conn)) -> dict:
         spread=payload.spread,
         version=payload.version,
     )
+
+
+# ---------------------------------------------------------------------------
+# Prepared single-metric recompute materials (historical version speed path)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/v1/verify/materials", tags=["verify"])
+def get_verify_materials(
+    version: int | None = Query(default=None, ge=1, description="只看指定版本；省略则返回全部版本"),
+    conn=Depends(get_conn),
+) -> dict:
+    """Readiness of the persisted per-version/per-metric recompute materials.
+
+    Only the material tables are queried; this never loads snapshot_json.
+    """
+    return materials.material_status(conn, version=version)
+
+
+@app.post("/api/v1/verify/materials/prepare", tags=["verify"])
+def prepare_verify_materials(payload: VerifyMaterialPrepareIn, conn=Depends(get_conn)) -> dict:
+    """(Re)build recompute materials.
+
+    * ``{version, metric_code}`` -> one historical single-metric material.
+    * ``{version}``             -> every metric + shared field circuits of one version.
+    * ``{}``                     -> every published version (startup retry / offline warm-up).
+
+    The verify endpoint also prepares lazily and retries on every request, so
+    this endpoint is the explicit "备齐 / 重试" hook for finance operations.
+    """
+    return materials.prepare_request(conn, version=payload.version, metric_code=payload.metric_code)
 
 
 # ---------------------------------------------------------------------------

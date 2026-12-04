@@ -86,6 +86,9 @@ RREF 特解（自由变量取 0），得到字段编号与精确系数。
 | `metric_loops` | 指标 ↔ 回路原口径包含关系 |
 | `switch_requests` | 每次提交的停收组、备注、`applied/blocked`、前后版本号、完整核定结果 JSON（审计） |
 | `supply_versions` | 不可变供数清单快照：v1 为初始全量清单；每次生效切换 +1，快照内含当时字段清单与每个指标的最优公式 |
+| `verify_version_index` | 历史单项复算加速目录：每个已备齐版本一行，存该版冻结的指标编号清单；版里有没有某指标不必读整份快照 |
+| `verify_metric_material` | 每个 `(版本, 指标)` 一行：同版**原口径**回路清单 + 精确公式 JSON（无公式时为 `NULL`），持久化、重启不丢 |
+| `verify_field_loop` | 规范化的 `(版本, 字段)` → 回路清单；同版多个指标引用同一字段只存一行，额外回路清单不随引用次数增长 |
 
 语义保证：
 
@@ -93,6 +96,11 @@ RREF 特解（自由变量取 0），得到字段编号与精确系数。
 - **生效切换**：单事务内写 `applied` 申请 → 字段置 `stopped` → 计算并写入新版本快照 → 回写版本号。
 - **下游“同一版”**：`GET /api/v1/supply-list` 永远返回最新版本快照；
   `GET /api/v1/supply-list/versions/{v}` 可钉住任意历史版本（v1 即原始清单与公式）。
+- **历史单项复算资料**：版本发布、服务启动（lifespan）、`python -m app.seed` 以及 verify 未命中时，
+  都会把所选版本/指标的原口径、公式与公式用到的字段回路写入上述三张资料表；
+  `POST /api/v1/verify/formula` 带 `version + metric_code` 时优先走资料快路径
+  （3 条窄 SQL，不读 `snapshot_json`、不读现行目录）。资料缺失或写入失败自动回退原快照复算并
+  顺带重试备齐；“没备齐”绝不会被当成“版里没有这个指标”。
 
 ---
 
@@ -102,19 +110,23 @@ RREF 特解（自由变量取 0），得到字段编号与精确系数。
 /workspace
 ├── app/
 │   ├── main.py          # FastAPI 路由、异常处理、生命周期、CORS
-│   ├── service.py       # 登记、核定、切换事务、版本快照、精确校验
-│   ├── solver.py        # Fraction 高斯消元 + minimax 最早开算选组
+│   ├── service.py       # 登记、核定、切换事务、版本快照、精确校验（共享计算核心）
+│   ├── materials.py     # 历史版单项复算资料表：备齐/重试、规范化回路清单、快路径读取、CLI
+│   ├── solver.py         # Fraction 高斯消元 + minimax 最早开算选组
 │   ├── timeutil.py      # UTC 时钟解析/格式化/绝对时刻
-│   ├── db.py            # SQLite 连接与 schema
+│   ├── db.py            # SQLite 连接与 schema（含 verify_* 资料表）
 │   ├── schemas.py       # Pydantic 入参校验
-│   └── seed.py          # 演示目录（10 回路 / 12 字段 / 6 指标）
+│   └── seed.py          # 演示目录（10 回路 / 12 字段 / 6 指标）+ 启动备齐资料
 ├── scripts/
 │   ├── trial_switch.py  # 纯标准库 HTTP 试跑器（带 24 项断言，实测通过）
+│   ├── prepare_verify_materials.py # 复算资料备齐/重试 CLI（等价 `python -m app.materials`）
+│   ├── verify_historical.py # 财务历史版单项复算断言 runner（连发两次，验证 prepared 快路径）
 │   ├── trial_switch.sh  # curl 版逐步请求脚本
 │   └── selfcheck.py     # 不依赖 HTTP 的服务层场景 + 随机精确校验
 ├── examples/
-│   └── switch-trial.http# VS Code REST Client / JetBrains HTTP Client 请求集
-├── tests/               # pytest：求解器单测 + API 全流程（21 项）
+│   ├── switch-trial.http     # VS Code REST Client / JetBrains HTTP Client 请求集
+│   └── verify-historical.http# ★ 历史 v1 单项复算请求 + 资料备齐/状态/404/全量对照
+├── tests/               # pytest：求解器单测 + API 全流程 + 资料快路径/parity/回退（39 项）
 ├── Dockerfile
 ├── docker-compose.yml
 ├── requirements.txt
@@ -137,6 +149,9 @@ curl -s http://127.0.0.1:8000/api/v1/health | python3 -m json.tool
 容器首次启动会自动执行 `python -m app.seed` 写入演示目录并发布 v1；
 SQLite 数据在命名卷 `energy-data` 的 `/data/energy.db`，重建容器不丢。
 配置了 `ENABLE_DEMO_ADMIN=1`，因此可调用重置接口反复试跑。
+启动的 seed 步骤与 API lifespan 还会把**所有已发布版本**的历史单项复算资料
+写入同一个 SQLite 卷（三张 `verify_*` 表），所以容器重启后 `version + metric_code`
+校验请求立即走窄读取快路径（机制与请求示例见第 7 节）。
 
 停止 / 查看日志 / 重置演示数据：
 
@@ -273,8 +288,10 @@ F10 是 M-TIE 的唯一精确载体，也是 M-BAL 任意表示中系数恒为 `
 | `GET /api/v1/supply-list?version=&biz_date=` | 同一版供数清单 + 各指标替代公式（默认最新版、`biz_date` 默认当天 UTC） |
 | `GET /api/v1/supply-list/versions` | 版本列表 |
 | `GET /api/v1/supply-list/versions/{v}?biz_date=` | 钉住历史版本 |
-| `POST /api/v1/verify/formula` | 传入回路净电量，逐指标精确比对公式值与原口径值 |
+| `POST /api/v1/verify/formula` | 传入回路净电量，逐指标精确比对公式值与原口径值；带 `version`+`metric_code` 且资料备齐时走持久化快路径（响应附加 `material` 来源块） |
 | `POST /api/v1/verify/random-check` | 服务端生成随机（可负）回路值，批量精确核对 |
+| `GET /api/v1/verify/materials?version=` | 查看各版本复算资料备齐状态（只查 `verify_*` 资料表，不读快照） |
+| `POST /api/v1/verify/materials/prepare` | 备齐/重试资料：`{}` 全部版本；`{"version":v}` 整版；`{"version":v,"metric_code":m}` 历史单项 |
 | `POST /api/v1/admin/reset-demo` | 仅 `ENABLE_DEMO_ADMIN=1` 时可用，重置为演示目录 v1 |
 
 下游典型调用：
@@ -308,7 +325,138 @@ curl -s 'http://localhost:8000/api/v1/supply-list?biz_date=2026-12-04' | python3
 
 ---
 
-## 7. 接入你自己的目录
+## 7. 历史版本单项复算加速（财务日结差额场景）
+
+财务查一笔日结差额时，会把**当天的回路净电量**代入某个**旧版本**的指标公式
+（剧本里即 v1 的 `M-BAL`）。`POST /api/v1/verify/formula` 同时带 `version`
+与 `metric_code` 的请求现在走持久化的“复算资料”快路径，请求/响应主体格式保持不变，
+只在单项响应上附加一个 `material` 来源块。
+
+### 7.1 备齐后只读三样东西（3 条窄 SQL，不读整份快照/现行目录）
+
+一次 `version=v, metric_code=m` 的命中请求只访问：
+
+1. `supply_versions v LEFT JOIN verify_version_index vi`（按主键）取该版冻结的
+   **指标编号目录**：版本不存在 → 404 `version_not_found`；目录中没有 `m` →
+   404 `metric_not_in_version`。两种判定都**不加载 `snapshot_json`**；
+2. `verify_metric_material` 的 `(v,m)` 行：同版所选指标的**原口径回路清单**
+   （`caliber_loops_json`）与**精确公式**（`formula_json`，无公式时为 `NULL`）；
+3. `verify_field_loop` 按公式非零项用到的字段编号 `IN (...)` 取这些字段的
+   **回路清单**（`loop_codes_json`）。
+
+不读 `snapshot_json`，也不读现行目录表（`loops/fields/field_loops/metrics/metric_loops`）：
+历史版公式引用的字段即使已在后续切换中停收，资料里冻结的仍是**该版本快照自带**的回路集合。
+测试 `test_fast_path_executes_only_material_queries` 用 SQLite trace 锁定了这条 SQL 足迹。
+
+### 7.2 回路清单按 `(版本, 字段)` 规范化，不随引用次数增长
+
+`verify_field_loop` 主键为 `PRIMARY KEY (version, field_code)`。同一版本里
+`M-BAL`、`M-PEAK`、`M-WS1` 都引用 F01，F01 的回路清单 `["C01","C02"]` 只存一行；
+增量备齐其他指标时对同一主键做 upsert，不会新增重复清单。演示 v1 全部公式共有
+**13 个“指标→字段”引用项**，去重后只落 **7 行**字段回路清单
+（F01,F02,F03,F04,F05,F06,F10）。跨版本各自一行（v1、v2 各 7 行），
+行数上界是“各版本公式实际用到的不同字段数”，与指标引用次数无关。
+
+### 7.3 备齐时机、没备齐/写失败的回退与重试
+
+资料是可重建的派生数据，**版本快照始终是唯一事实源**。备齐发生在：
+
+- v1 基线发布、每次生效切换写入新版本之后（同进程 best-effort）；
+- 服务 lifespan 启动时 `materials.ensure_all_versions`（遍历所有已发布版本）；
+- 容器启动命令 `python -m app.seed` 末尾同样执行全量备齐；
+- verify 请求未命中资料时，用**本次已从快照读出的内容**顺带（重）写该指标资料。
+
+写入的三张表都在原 SQLite 数据卷（Compose 命名卷 `energy-data:/data/energy.db`），
+**服务/容器重启后资料仍在**，重启后的第一个历史单项请求即 `source=prepared`。
+
+容错语义（有测试覆盖）：
+
+- 索引/指标行/字段回路行任一缺失或不完整 → 快路径返回“未命中”，
+  `verify_formula` 改走**原快照全量复算**（算法与响应结构和旧版完全一致），
+  随后 best-effort 补写资料；响应 `material.source="snapshot_fallback"`，
+  补写成功带 `"prepared": true, "retried": true`，失败带 `"prepared": false, "error": ...`；
+- 补写失败（如注入磁盘错误）不影响本次校验结果，下一次请求或显式 prepare 会重试；
+- **“还没备齐”不等于“版里没有这个指标”**：404 只由冻结指标目录或快照扫描的真实结果给出；
+  例如索引行缺失时即使请求的指标真的不存在，也会先走快照得到正确 404，而不是误判。
+
+显式备齐/重试（运维或财务脚本可调用）：
+
+```bash
+# 全部版本、全部指标（启动预热 / 失败后重试）
+curl -s -X POST http://127.0.0.1:8000/api/v1/verify/materials/prepare \
+  -H 'Content-Type: application/json' -d '{}'
+
+# 只备齐历史 v1 的 M-BAL 单项
+curl -s -X POST http://127.0.0.1:8000/api/v1/verify/materials/prepare \
+  -H 'Content-Type: application/json' \
+  -d '{"version": 1, "metric_code": "M-BAL"}'
+
+# 查看备齐状态（只查资料表）
+curl -s 'http://127.0.0.1:8000/api/v1/verify/materials?version=1' | python3 -m json.tool
+
+# 命令行等价物（容器内也可执行：docker compose exec api python -m app.materials --all）
+python3 scripts/prepare_verify_materials.py --version 1 --metric-code M-BAL
+python3 -m app.materials --all
+```
+
+### 7.4 数值与逐项贡献和同版全量复算逐项一致
+
+快路径与快照路径共用 `service.build_verify_check` 这一个精确计算核心
+（`fractions.Fraction`，系数取 `coefficient_num/coefficient_den`，term 顺序不变）：
+
+- 缺回路按 0（请求里没给的回路不影响求和，与旧行为一致）；
+- 指标在该版没有公式（`formula_json=NULL`）→ 仍返回原规则项
+  `{equal:false, reason:"no_formula", caliber_value:<精确串>, formula_value:null}`；
+- `caliber_value`、`formula_value` 与每个 term 的 `field_value/contribution`
+  与同版全量复算（不带 `metric_code` 的同一请求）对应项**逐字段相等**。
+
+`tests/test_verify_materials.py`（18 项）对 v1/v2 全部 6 个指标，用固定手算值、
+稀疏缺省、分数/小数字符串、随机可负整数等多组入参做了单项 ↔ 全量 check 等值比对，
+并覆盖去重行数、SQL 足迹、两类 404、删行回退修复、写入失败重试、新连接/新
+TestClient 重启持久化、无公式指标等分支。
+
+### 7.5 财务历史版单项复算请求（可直接使用）
+
+请求集见 [`examples/verify-historical.http`](examples/verify-historical.http)，
+核心请求（与财务查差额的调用方式一致，`version` 钉住旧版）：
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/v1/verify/formula \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "version": 1,
+    "metric_code": "M-BAL",
+    "loop_values": {
+      "C01": 10, "C02": 7, "C03": 0,
+      "C04": 20, "C05": 11, "C06": 0,
+      "C07": 30, "C08": 13, "C09": -4, "C10": 6
+    }
+  }' | python3 -m json.tool
+```
+
+手算锚点（本请求实测返回）：原口径 `M-BAL = C01+C04+C07 = 60`；
+公式侧 `F01(17) + F03(31) + F05(43) − F10(31) = 60`，逐项贡献
+`F01=17, F03=31, F05=43, F10=-31`；响应中
+`material.source="prepared"`、`material.field_loop_rows=4`。
+
+不带断言地跑一遍并自动核对这些数值、连发两次以展示“首次可能补资料、第二次必走快路径”：
+
+```bash
+python3 scripts/verify_historical.py            # 默认打 http://127.0.0.1:8000，v1/M-BAL
+python3 scripts/verify_historical.py --version 2 --metric-code M-TIE
+```
+
+### 7.6 提速实测（本交付沙箱）
+
+- 演示库 `snapshot_json` 仅 5.9 KB 时，服务层单次调用约 0.24 ms（快路径）
+  vs 0.29 ms（旧全量路径），数据量太小差距不明显；HTTP 实测约 3–7 ms/次（含框架开销）。
+- 构造 **0.58 MiB 快照（4004 字段 / 401 指标）** 的压测库：快路径 **0.20 ms/次**，
+  旧全量路径 **10.0 ms/次**（其中快照 load+parse 8.4 ms），约 **50×**；
+  快路径只读单个指标与 2–4 个字段回路行，耗时不随整份快照体积增长。
+
+---
+
+## 8. 接入你自己的目录
 
 1. 先 `POST /api/v1/loops` 登记全部原子回路（编号稳定，如 `WS1-L1`）。
 2. `POST /api/v1/fields` 登记每个电表字段：入仓时钟 + 它包含的回路编号；
@@ -325,22 +473,25 @@ curl -s 'http://localhost:8000/api/v1/supply-list?biz_date=2026-12-04' | python3
 
 ---
 
-## 8. 本地开发与自测
+## 9. 本地开发与自测
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+pip install pytest==8.3.4 httpx==0.28.1        # 跑测试需要（requirements 只含运行时依赖）
 python -m app.seed --reset
 ENABLE_DEMO_ADMIN=1 uvicorn app.main:app --reload --port 8000
 
 # 另开终端：
-python -m pytest -q                 # 21 项测试（求解器 + API 全流程）
+python -m pytest -q                 # 39 项测试（求解器 + API 全流程 + 复算资料快路径/回退/重启）
 python scripts/selfcheck.py          # 服务层三场景 + 3600 次随机精确核对
 python scripts/trial_switch.py       # 对运行中的服务做 24 项 HTTP 断言
+python scripts/verify_historical.py  # 财务历史版单项复算断言（v1/M-BAL，含 prepared 快路径）
+python scripts/prepare_verify_materials.py --all   # 手动备齐/重试复算资料
 bash scripts/trial_switch.sh         # curl 逐步请求
 ```
 
-### 本次交付的实测记录（在交付环境中真实执行）
+### 基线交付的实测记录（在交付环境中真实执行）
 
 - `python3 -m pytest tests/ -q` → **21 passed**（含 Fraction 精确系数、minimax 选组、
   随机回路恒等、409 拒切且状态不变、201 生效升版、已停收排除、版本钉选、校验接口）。
@@ -353,9 +504,39 @@ bash scripts/trial_switch.sh         # curl 逐步请求
   **good submit 201** / supply 200 / post-v2 preview 200 / versions 200 / verify 200。
 - `docker-compose.yml` 已通过 YAML 解析与结构核对，`/openapi.json` 与 `/docs` 均 200。
 
+### 历史单项复算加速本次交付的实测记录（同一沙箱，真实执行）
+
+- `python3 -m pytest tests/ -q` → **39 passed**（原 21 项全部保持通过 + 新增
+  `tests/test_verify_materials.py` 18 项：去重行数、SQL 足迹、404 索引判定、
+  v1/v2 全指标多组入参与全量复算逐项等值、删行回退修复、写入失败重试、
+  新连接/新 TestClient 重启持久化、无公式原规则、prepare/status 端点）。
+- `python3 scripts/selfcheck.py` → 仍 **SELFCHECK OK**（重构校验核心后三场景与
+  v1/v2 各 1800 次随机精确核对不变）。
+- 用固定临时 SQLite 文件（`ENERGY_DB=/tmp/live-energy/energy.db`）真实启动
+  uvicorn（127.0.0.1:8000，服务版本 1.1.0）：
+  - `python3 scripts/verify_historical.py` → **12 项 `[PASS]` / HISTORICAL VERIFY OK**，
+    v1/M-BAL 口径与逐项贡献 `60`、`17/31/43/-31` 全部断言通过，第二次调用
+    `material.source=prepared`（约 3–7 ms/HTTP 调用）；
+  - `python3 scripts/trial_switch.py` → 仍 **24 项 `[PASS]` / TRIAL OK**
+    （reset→409→201 v2→verify 全流程，reset 与升版后的资料备齐均正常）；
+  - **重启验证**：kill uvicorn 后用同一 DB 文件重启，health 显示 `catalog_version=2`，
+    立即请求 v1/M-BAL、v2/M-BAL、v2/M-TIE、v1/M-PEAK 全部 `source=prepared` 且数值正确，
+    v1 未知指标仍 404 `metric_not_in_version`；
+  - **故障注入**：带外删除 v1/M-BAL 资料行与 F10 回路行后请求 →
+    `source=snapshot_fallback`、结果仍为 60 且贡献完整，资料被懒重建；第二次请求恢复
+    `prepared`；`POST /verify/materials/prepare {}` 重试返回 `errors: []`；
+  - 404 线格式核对：`version=1,metric_code=M-DOES-NOT-EXIST` → HTTP 404
+    `error.code=metric_not_in_version`；`version=99` → 404 `version_not_found`，
+    响应沿用全局 `{"applied":false,"error":{...}}` 格式。
+- 性能压测（服务层，3000 次/组）：演示 5.9 KB 快照快路径 0.24 ms vs 旧路径 0.29 ms；
+  构造 0.58 MiB 快照（4004 字段 / 401 指标）后快路径 0.20 ms vs 旧路径 10.0 ms
+  （约 50×，快照解析占 8.4 ms），快路径固定 3 条窄 SQL。
+- `docker-compose.yml` / `Dockerfile` 再次通过 YAML 解析与关键构建行核对；
+  本沙箱无 Docker/Compose 可执行文件且无 root，未实际 `docker compose build/up`。
+
 ---
 
-## 9. 已实现 / 实测 / 未完成与边界
+## 10. 已实现 / 实测 / 未完成与边界
 
 **已实现**
 
@@ -364,24 +545,40 @@ bash scripts/trial_switch.sh         # curl 逐步请求
   受阻双原因（无公式 / 超截止）与完整候选公式回传。
 - 切换原子性与版本快照：被拒不改清单公式；生效才停字段、升版本；历史版本可钉选；
   已停收字段不参与后续核定，重复提交明确 409。
+- **历史版 `version+metric_code` 单项复算加速**：三张持久化资料表
+  （版本指标目录 / 单项口径+公式 / 规范化 `(版本,字段)` 回路清单），
+  快路径只读所选指标及其公式用到的字段回路；同版多指标共享字段清单、行数不随引用增长；
+  启动/发布/seed/懒加载多处备齐，重启存活；未备齐或写入失败自动回退原快照复算并可重试，
+  不把未备齐误判为指标不存在；快路径与全量复算共用精确计算核心，值与逐项贡献严格一致。
+- 备齐/状态 API（`GET /verify/materials`、`POST /verify/materials/prepare`）、
+  `python -m app.materials` / `scripts/prepare_verify_materials.py` CLI、
+  `scripts/verify_historical.py` 断言 runner 与 `examples/verify-historical.http` 请求集。
 - Dockerfile（python:3.11-slim）+ docker-compose.yml（命名卷、健康检查、UTC、演示重置开关）。
-- 可重复试跑材料：`examples/switch-trial.http`、`scripts/trial_switch.sh`、
-  `scripts/trial_switch.py`、`scripts/selfcheck.py`、pytest 套件与本 README。
+- 可重复试跑材料：`examples/switch-trial.http`、`examples/verify-historical.http`、
+  `scripts/trial_switch.sh`、`scripts/trial_switch.py`、`scripts/verify_historical.py`、
+  `scripts/prepare_verify_materials.py`、`scripts/selfcheck.py`、pytest 套件与本 README。
 
 **已实测（本沙箱）**
 
-- 全部 pytest、服务层自检、对真实 uvicorn 进程的 HTTP 全流程试跑（见第 8 节），
-  关键数值（02:20>02:00 阻塞、`F01+F03+F05-F10`、03:20 最早开算、60=60 校验）均符合设计。
+- 全部 39 项 pytest、服务层自检、对真实 uvicorn 进程的 HTTP 全流程试跑与**进程重启后**
+  资料命中（见第 9 节实测记录），关键数值（02:20>02:00 阻塞、`F01+F03+F05-F10`、
+  03:20 最早开算、60=60 校验、13 引用→7 行回路清单）均符合设计；
+  并做了删行/写入失败注入下的回退与重试验证、大快照约 50× 压测。
 
 **未完成 / 受限**
 
-- 本沙箱**没有 Docker / Compose 可执行文件**（也无 root 安装），因此
-  `docker compose build/up` 未在本机实际跑过；Dockerfile 与 Compose 已做静态核对，
-  请在有 Docker 的环境按第 4 节首跑确认（依赖均为 PyPI 固定版本）。
+- 本沙箱**没有 Docker / Compose 可执行文件**（容器内无 docker CLI/socket，也无 root 安装），
+  因此 `docker compose build/up` 未在本机实际跑过；Dockerfile 与 Compose 已做 YAML/结构核对，
+  且同一启动命令（`python -m app.seed && uvicorn ...`）与同一 `ENERGY_DB` 卷路径已用临时
+  SQLite 文件真实跑通并验证重启持久化。请在有 Docker 的环境按第 4 节首跑确认
+  （依赖均为 PyPI 固定版本；测试依赖 pytest/httpx 未写入 requirements.txt，与基线一致）。
 - 未做认证、授权与多租户（定位为内网能耗平台的切换控制面；如需可在网关或
   FastAPI 依赖中加 token/OAuth）。
 - 未做前端页面；交互能力由 `/docs`、OpenAPI 与随附请求脚本覆盖。
 - 本服务管理“目录与切换核定”，不持久化每日回路净电量明细；
   等价性由向量代数保证并可用 `verify/*` 传入任意数值复核。
+- 资料表是快照的派生缓存：当前目录无字段/指标更新删除接口、版本快照不可变，
+  因此资料与快照不会漂移；若将来开放目录改写或直接改库，需要在同一事务内失效/重建资料
+  （prepare 接口与 CLI 可随时全量重建）。
 - 时间模型按 **UTC 业务日 + 次日 UTC 时钟**建模；若车间日界采用其他时区，
   调用方应把业务日期换算为对应的 UTC 日期后传 `biz_date`（时钟比较本身不受影响）。

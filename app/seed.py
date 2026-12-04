@@ -114,6 +114,15 @@ def main() -> None:
         print("seed complete:", counts)
         print("catalog counts:", overview["counts"])
         print("supply versions:", [(v["version"], v["note"], v["field_count"]) for v in versions])
+        # Warm the persisted verify materials for every published version so
+        # the version+metric recompute fast path is ready before uvicorn.
+        from . import materials
+
+        material_report = materials.ensure_all_versions(conn)
+        print(
+            "verify materials:",
+            {"versions": material_report["versions"], "errors": material_report["errors"]},
+        )
     finally:
         conn.close()
 

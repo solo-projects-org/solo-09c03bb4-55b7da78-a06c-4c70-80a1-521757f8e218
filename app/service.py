@@ -8,14 +8,17 @@ All money/energy arithmetic relevant to formula equality stays in
 from __future__ import annotations
 
 import json
+import logging
 import random
 import sqlite3
 from datetime import date, datetime, timezone
 from fractions import Fraction
-from typing import Any
+from typing import Any, Sequence
 
 from . import solver
 from .timeutil import format_clock, iso_utc, next_day_instant, parse_clock
+
+logger = logging.getLogger(__name__)
 
 SELECTION_POLICY = "minimax_max_field_arrival_then_field_code"
 TIMEZONE = "UTC"
@@ -453,7 +456,22 @@ def ensure_baseline_version(conn: sqlite3.Connection) -> dict[str, Any] | None:
         (version, snapshot["created_at"], snapshot["note"], SELECTION_POLICY, json.dumps(snapshot, ensure_ascii=False)),
     )
     conn.commit()
+    # Derived single-item recompute materials are prepared right away so the
+    # version+metric verify fast path is warm after first boot.  Failure here
+    # never blocks publishing the snapshot; verify falls back and retries.
+    safe_materialize_version(conn, version)
     return snapshot
+
+
+def safe_materialize_version(conn: sqlite3.Connection, version: int) -> dict[str, Any] | None:
+    """Best-effort preparation of one version's verify materials."""
+    try:
+        from . import materials
+
+        return materials.materialize_version(conn, version)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("verify material preparation failed for v%s: %r", version, exc)
+        return None
 
 
 def list_versions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -576,6 +594,10 @@ def submit_switch(
             (new_version, json.dumps(evaluation, ensure_ascii=False), request_id),
         )
         conn.commit()
+        # New immutable version is published: prepare its single-item
+        # recompute materials best-effort (snapshot remains the source of
+        # truth and the verify endpoint retries preparation on demand).
+        safe_materialize_version(conn, new_version)
         return {
             "applied": True,
             "request_id": request_id,
@@ -647,74 +669,189 @@ def _field_values_from_loops(
     return values
 
 
+def _echo_loop_values(loop_values: dict[str, Fraction]) -> dict[str, str]:
+    return {code: solver.exact_coefficient_string(value) for code, value in loop_values.items()}
+
+
+def build_verify_check(
+    *,
+    metric_code: str,
+    caliber_loops: Sequence[str],
+    formula: dict[str, Any] | None,
+    loop_values: dict[str, Fraction],
+    field_loop_lists: dict[str, list[str]] | None = None,
+    conn: sqlite3.Connection | None = None,
+    used_field_codes: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Compute one metric's exact verification item.
+
+    This is the single arithmetic core shared by the full-snapshot recompute
+    and the prepared-material fast path, so the returned ``caliber_value``,
+    ``formula_value`` and every ``term_values`` contribution are guaranteed
+    to be identical between the two routes.
+
+    Field day values are either summed from an explicit frozen
+    ``field_loop_lists`` mapping (prepared material) or read from the live
+    ``field_loops`` catalog table for ``used_field_codes`` (snapshot
+    fallback).  Any loop absent from the request counts as zero, matching the
+    original rule.
+    """
+    caliber = sum((loop_values.get(code, Fraction(0)) for code in caliber_loops), Fraction(0))
+    if formula is None:
+        # No published exact formula for this version's metric: keep the
+        # original no_formula rule (the caliber value is still returned).
+        return {
+            "metric_code": metric_code,
+            "equal": False,
+            "reason": "no_formula",
+            "caliber_value": solver.exact_coefficient_string(caliber),
+            "formula_value": None,
+        }
+
+    terms = formula["terms"]
+    if field_loop_lists is not None:
+        field_values: dict[str, Fraction] = {
+            code: sum((loop_values.get(loop_code, Fraction(0)) for loop_code in loops), Fraction(0))
+            for code, loops in field_loop_lists.items()
+        }
+    else:
+        if conn is None:
+            raise ValueError("conn is required when field_loop_lists is not supplied")
+        field_values = _field_values_from_loops(conn, loop_values, list(used_field_codes or []))
+
+    formula_value = Fraction(0)
+    term_values: list[dict[str, Any]] = []
+    for term in terms:
+        coef = Fraction(term["coefficient_num"], term["coefficient_den"])
+        fv = field_values.get(term["field_code"], Fraction(0))
+        contribution = coef * fv
+        formula_value += contribution
+        term_values.append(
+            {
+                "field_code": term["field_code"],
+                "coefficient": term["coefficient"],
+                "field_value": solver.exact_coefficient_string(fv),
+                "contribution": solver.exact_coefficient_string(contribution),
+            }
+        )
+    return {
+        "metric_code": metric_code,
+        "equal": formula_value == caliber,
+        "caliber_value": solver.exact_coefficient_string(caliber),
+        "formula_value": solver.exact_coefficient_string(formula_value),
+        "term_values": term_values,
+    }
+
+
 def verify_formula(
     conn: sqlite3.Connection,
     loop_values_raw: dict[str, Any],
     version: int | None = None,
     metric_code: str | None = None,
 ) -> dict[str, Any]:
+    """Verify loop net values against one version's metric formula(s).
+
+    When both ``version`` (or the latest version) and ``metric_code`` are
+    given and the per-version prepared recompute material is complete, only
+    the tiny material rows for that one metric plus its formula-used field
+    circuit lists are read -- the whole ``snapshot_json`` and the live
+    catalog are not touched.  Otherwise the original full-snapshot path runs
+    and the selected metric's material is (best-effort) (re)built so later
+    requests take the fast path.  A missing/unfinished material is never
+    mistaken for a missing metric: metric absence is decided from the
+    version's frozen metric directory or from the snapshot itself.
+    """
+    loop_values = {code: _fraction_value(value) for code, value in loop_values_raw.items()}
+    echo = _echo_loop_values(loop_values)
+
+    # Fast path: persisted per-(version, metric) recompute material.
+    if metric_code is not None:
+        from . import materials
+
+        try:
+            hit = materials.try_prepared_verify(
+                conn, version=version, metric_code=metric_code, loop_values=loop_values
+            )
+        except CatalogError:
+            # Genuine version/metric-not-found from the frozen index.
+            raise
+        except Exception as exc:  # noqa: BLE001 - any material-store issue must fall back
+            logger.warning("prepared verify material lookup failed, falling back to snapshot: %r", exc)
+            hit = None
+
+        if hit is not None:
+            check = hit["check"]
+            return {
+                "version": hit["version"],
+                "all_equal": bool(check["equal"]),
+                "loop_values": echo,
+                "checks": [check],
+                "material": hit["material"],
+            }
+
+    # Original path: load the immutable version snapshot (whole JSON) and
+    # recompute every requested metric from it.
     snapshot = (
         get_version_snapshot(conn, version)
         if version is not None
         else latest_snapshot(conn)
     )
-    loop_values = {code: _fraction_value(value) for code, value in loop_values_raw.items()}
 
     checks: list[dict[str, Any]] = []
-    all_equal = True
     for metric in snapshot["metrics"]:
         if metric_code is not None and metric["code"] != metric_code:
             continue
-        formula = metric.get("formula")
-        caliber = sum((loop_values.get(code, Fraction(0)) for code in metric["loop_codes"]), Fraction(0))
-        if formula is None:
-            checks.append(
-                {
-                    "metric_code": metric["code"],
-                    "equal": False,
-                    "reason": "no_formula",
-                    "caliber_value": solver.exact_coefficient_string(caliber),
-                    "formula_value": None,
-                }
-            )
-            all_equal = False
-            continue
-        used_fields = [term["field_code"] for term in formula["terms"]]
-        field_values = _field_values_from_loops(conn, loop_values, used_fields)
-        formula_value = Fraction(0)
-        term_values = []
-        for term in formula["terms"]:
-            coef = Fraction(term["coefficient_num"], term["coefficient_den"])
-            fv = field_values.get(term["field_code"], Fraction(0))
-            contribution = coef * fv
-            formula_value += contribution
-            term_values.append(
-                {
-                    "field_code": term["field_code"],
-                    "coefficient": term["coefficient"],
-                    "field_value": solver.exact_coefficient_string(fv),
-                    "contribution": solver.exact_coefficient_string(contribution),
-                }
-            )
-        equal = formula_value == caliber
-        all_equal = all_equal and equal
+        used_fields = [term["field_code"] for term in (metric.get("formula") or {}).get("terms", [])]
         checks.append(
-            {
-                "metric_code": metric["code"],
-                "equal": equal,
-                "caliber_value": solver.exact_coefficient_string(caliber),
-                "formula_value": solver.exact_coefficient_string(formula_value),
-                "term_values": term_values,
-            }
+            build_verify_check(
+                metric_code=metric["code"],
+                caliber_loops=metric["loop_codes"],
+                formula=metric.get("formula"),
+                loop_values=loop_values,
+                conn=conn,
+                used_field_codes=used_fields,
+            )
         )
     if metric_code is not None and not checks:
         raise CatalogError(404, "metric_not_in_version", f"版本 v{snapshot['version']} 中没有指标 {metric_code}")
-    return {
+
+    result: dict[str, Any] = {
         "version": snapshot["version"],
-        "all_equal": all_equal,
-        "loop_values": {k: solver.exact_coefficient_string(v) for k, v in loop_values.items()},
+        "all_equal": all(check["equal"] for check in checks),
+        "loop_values": echo,
         "checks": checks,
     }
+
+    if metric_code is not None:
+        # Best-effort (re)preparation from the snapshot just recomputed from.
+        # Failures are reported in the provenance block but never fail the
+        # verification; the next request retries preparation.
+        material_meta: dict[str, Any] = {
+            "source": "snapshot_fallback",
+            "version": snapshot["version"],
+            "metric_code": metric_code,
+            "prepared": False,
+        }
+        try:
+            from . import materials
+
+            prep = materials.prepare_metric_from_snapshot(
+                conn, snapshot=snapshot, metric_code=metric_code
+            )
+            material_meta.update(
+                {
+                    "prepared": True,
+                    "field_loop_rows": prep.get("field_loop_rows"),
+                    "prepared_at": prep.get("prepared_at"),
+                    "retried": True,
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("lazy material preparation failed for v%s/%s: %r", snapshot["version"], metric_code, exc)
+            material_meta["error"] = f"{type(exc).__name__}: {exc}"
+        result["material"] = material_meta
+
+    return result
 
 
 def random_check(

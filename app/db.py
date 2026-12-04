@@ -98,9 +98,54 @@ CREATE TABLE IF NOT EXISTS supply_versions (
     snapshot_json        TEXT NOT NULL
 );
 
+-- Lightweight per-version metric directory for the speed path of
+-- POST /api/v1/verify/formula (version + metric_code).  It records the
+-- ordered metric codes frozen in that version's snapshot so a missing
+-- metric can be answered with 404 without loading snapshot_json or the
+-- live catalog tables.  One row per prepared version.
+CREATE TABLE IF NOT EXISTS verify_version_index (
+    version              INTEGER PRIMARY KEY REFERENCES supply_versions(version) ON DELETE CASCADE,
+    metric_codes_json    TEXT NOT NULL,
+    metric_count         INTEGER NOT NULL,
+    checksum             TEXT NOT NULL DEFAULT '',
+    material_state       TEXT NOT NULL DEFAULT 'indexed'
+                         CHECK (material_state IN ('indexed','ready')),
+    prepared_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    updated_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+);
+
+-- One row per (version, metric): the version-frozen original caliber loop
+-- set and the exact published formula (formula_json IS NULL when the
+-- version's metric had no exact formula; verification keeps the original
+-- no_formula rule).  Survives restarts in the same SQLite data volume.
+CREATE TABLE IF NOT EXISTS verify_metric_material (
+    version              INTEGER NOT NULL REFERENCES supply_versions(version) ON DELETE CASCADE,
+    metric_code          TEXT NOT NULL,
+    metric_name          TEXT NOT NULL DEFAULT '',
+    deadline_seconds     INTEGER,
+    caliber_loops_json   TEXT NOT NULL,
+    formula_json         TEXT,
+    checksum             TEXT NOT NULL DEFAULT '',
+    prepared_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    PRIMARY KEY (version, metric_code)
+);
+
+-- Normalized, version-scoped field circuit lists used by prepared formulas.
+-- A (version, field_code) pair is stored exactly once even when several
+-- metrics of the same version reference the field: the extra circuit list
+-- never grows with the number of metric references.
+CREATE TABLE IF NOT EXISTS verify_field_loop (
+    version              INTEGER NOT NULL REFERENCES supply_versions(version) ON DELETE CASCADE,
+    field_code           TEXT NOT NULL,
+    loop_codes_json      TEXT NOT NULL,
+    prepared_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    PRIMARY KEY (version, field_code)
+);
+
 CREATE INDEX IF NOT EXISTS idx_field_loops_loop ON field_loops(loop_code);
 CREATE INDEX IF NOT EXISTS idx_metric_loops_loop ON metric_loops(loop_code);
 CREATE INDEX IF NOT EXISTS idx_switch_requests_submitted ON switch_requests(submitted_at);
+CREATE INDEX IF NOT EXISTS idx_verify_metric_material_code ON verify_metric_material(metric_code);
 """
 
 

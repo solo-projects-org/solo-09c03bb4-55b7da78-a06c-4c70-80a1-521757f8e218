@@ -58,6 +58,17 @@ class VerifyFormulaIn(BaseModel):
     metric_code: str | None = None
 
 
+class VerifyMaterialPrepareIn(BaseModel):
+    version: int | None = Field(default=None, ge=1, description="供数版本；省略则准备全部已发布版本")
+    metric_code: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_\-]+$",
+        description="仅准备该版本下的单个指标；省略则整版全部指标",
+    )
+
+
 class RandomCheckIn(BaseModel):
     iterations: int = Field(default=200, ge=1, le=10000)
     seed: int = 20261204
